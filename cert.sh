@@ -19,6 +19,70 @@ ok()   { echo -e "${GREEN}$*${NC}"; }
 err()  { echo -e "${RED}$*${NC}"; }
 warn() { echo -e "${YELLOW}$*${NC}"; }
 
+# mostra onde deu erro, em vez de parar em silêncio
+trap 'err "ERRO na linha $LINENO: $BASH_COMMAND"' ERR
+
+# ---------- funções de porta ----------
+port_busy() { ss -ltnH "sport = :$1" 2>/dev/null | grep -q .; }
+
+# imprime "unidade|programa" de quem está usando a porta
+port_owner() {
+    local line pid prog unit
+    line=$(ss -ltnpH "sport = :$1" 2>/dev/null | head -1)
+    prog=$(echo "$line" | grep -o 'users:(("[^"]*"' | head -1 | cut -d'"' -f2)
+    pid=$(echo "$line" | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
+    unit=""
+    if [ -n "$pid" ]; then unit=$(ps -o unit= -p "$pid" 2>/dev/null | tr -d ' ' || true); fi
+    echo "${unit}|${prog}"
+}
+
+next_free_port() {
+    local p=$1
+    while port_busy "$p"; do p=$((p+1)); done
+    echo "$p"
+}
+
+save_conf() {
+    cat > "$CONF" <<EOF
+DOMAIN=$DOMAIN
+EMAIL=$EMAIL
+SSH_PORT=$SSH_PORT
+WS_PORT=$WS_PORT
+WSS_PORT=$WSS_PORT
+SSL_PORT=$SSL_PORT
+EOF
+}
+
+# resolve_port NOME_DA_VARIAVEL PORTA_ALTERNATIVA ROTULO
+resolve_port() {
+    local var=$1 alt=$2 label=$3 port info unit prog r newp
+    port=${!var}
+    port_busy "$port" || return 0
+    info=$(port_owner "$port"); unit=${info%%|*}; prog=${info##*|}
+    warn "A porta $port ($label) já está em uso por: ${prog:-programa desconhecido}${unit:+ ($unit)}"
+    newp=$(next_free_port "$alt")
+    echo "  1) Parar e desativar ${unit:-esse programa} e usar a porta $port aqui"
+    echo "  2) Manter o programa e usar a porta $newp para $label"
+    echo "  3) Cancelar a instalação"
+    read -rp "Escolha [1/2/3]: " r
+    case "$r" in
+        1)
+            if [[ "$unit" == *.service ]]; then
+                systemctl stop "$unit" || true
+                systemctl disable "$unit" >/dev/null 2>&1 || true
+                sleep 1
+            fi
+            if port_busy "$port"; then
+                err "Não consegui liberar a porta $port. Pare o programa manualmente e rode de novo."
+                exit 1
+            fi
+            ;;
+        2) printf -v "$var" '%s' "$newp"; ok "$label vai usar a porta $newp." ;;
+        *) err "Instalação cancelada."; exit 1 ;;
+    esac
+}
+# --- fim funcoes de porta ---
+
 if [ "$EUID" -ne 0 ]; then err "Execute como root."; exit 1; fi
 command -v apt-get >/dev/null 2>&1 || { err "Precisa de Ubuntu/Debian (apt)."; exit 1; }
 command -v systemctl >/dev/null 2>&1 || { err "Precisa de systemd."; exit 1; }
@@ -50,8 +114,11 @@ SSL_PORT="${SSL_PORT:-444}"
 # ---------- 1. pacotes ----------
 echo "[1/7] Instalando pacotes..."
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq certbot stunnel4 python3 openssl curl iproute2 >/dev/null
+apt-get update -qq || warn "apt update falhou (repositório com problema?). Tentando instalar mesmo assim..."
+if ! apt-get install -y -qq certbot stunnel4 python3 openssl curl iproute2 >/dev/null; then
+    err "Falha ao instalar pacotes. Rode manualmente: apt-get install -y certbot stunnel4 python3 openssl curl iproute2"
+    exit 1
+fi
 # o serviço padrão do stunnel4 não é usado (usamos o nosso próprio)
 systemctl disable --now stunnel4 >/dev/null 2>&1 || true
 
@@ -62,14 +129,7 @@ STUNNEL_BIN=$(command -v stunnel4 || command -v stunnel || true)
 echo "[2/7] Criando configuração e proxy WebSocket..."
 mkdir -p "$DIR/ssl"
 
-cat > "$CONF" <<EOF
-DOMAIN=$DOMAIN
-EMAIL=$EMAIL
-SSH_PORT=$SSH_PORT
-WS_PORT=$WS_PORT
-WSS_PORT=$WSS_PORT
-SSL_PORT=$SSL_PORT
-EOF
+save_conf
 
 cat > "$DIR/ws-proxy.py" <<'PYEOF'
 #!/usr/bin/env python3
@@ -79,6 +139,7 @@ import asyncio
 import logging
 import socket
 import ssl
+import sys
 
 RESPONSE = (b"HTTP/1.1 101 Switching Protocols\r\n"
             b"Upgrade: websocket\r\n"
@@ -166,22 +227,36 @@ def main():
     ctx = None
     if args.tls:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        except AttributeError:  # Python 3.6
+            ctx.options |= (ssl.OP_NO_SSLv2 | ssl.OP_NO_SSLv3 |
+                            ssl.OP_NO_TLSv1 | ssl.OP_NO_TLSv1_1)
         ctx.load_cert_chain(args.tls[0], args.tls[1])
 
     logging.getLogger("asyncio").setLevel(logging.CRITICAL)
 
-    async def run():
-        kw = {"backlog": 512}
-        if ctx is not None:
-            kw["ssl"] = ctx
+    kw = {"backlog": 512}
+    if ctx is not None:
+        kw["ssl"] = ctx
+        if sys.version_info >= (3, 7):
             kw["ssl_handshake_timeout"] = 10
-        server = await asyncio.start_server(
-            lambda r, w: handle(r, w, target), "0.0.0.0", args.port, **kw)
-        async with server:
-            await server.serve_forever()
 
-    asyncio.run(run())
+    async def start():
+        return await asyncio.start_server(
+            lambda r, w: handle(r, w, target), "0.0.0.0", args.port, **kw)
+
+    if sys.version_info >= (3, 7):
+        async def run():
+            server = await start()
+            async with server:
+                await server.serve_forever()
+        asyncio.run(run())
+    else:  # Python 3.6 (Ubuntu 18.04)
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(start())
+        loop.run_forever()
 
 
 if __name__ == "__main__":
@@ -471,6 +546,7 @@ while true; do
 done
 DPEOF
 chmod 755 /usr/local/bin/dp
+ln -sf /usr/local/bin/dp /usr/local/bin/DP   # funciona digitando dp ou DP
 
 # ---------- 3. firewall e certificado ----------
 echo "[3/7] Preparando firewall e emitindo certificado SSL..."
@@ -486,6 +562,7 @@ fi
 systemctl stop dropnet-ws dropnet-wss dropnet-ssl >/dev/null 2>&1 || true
 
 CERT="/etc/letsencrypt/live/$DOMAIN"
+CERT_STOPPED=""
 
 if [ ! -f "$CERT/fullchain.pem" ]; then
     MYIP=$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null || true)
@@ -500,11 +577,20 @@ if [ ! -f "$CERT/fullchain.pem" ]; then
         read -rp "Continuar mesmo assim? [s/N] " r
         [[ "$r" =~ ^[sS]$ ]] || exit 1
     fi
-    if ss -ltnH "sport = :80" | grep -q .; then
-        err "A porta 80 está em uso (o certbot precisa dela para emitir):"
-        ss -ltnp "sport = :80"
-        err "Pare esse programa, rode o script de novo e depois reinicie-o."
-        exit 1
+    if port_busy 80; then
+        info=$(port_owner 80); unit=${info%%|*}; prog=${info##*|}
+        warn "A porta 80 está em uso por ${prog:-programa desconhecido}. O certbot só precisa dela durante a emissão."
+        if [[ "$unit" == *.service ]]; then
+            read -rp "Parar $unit temporariamente e religar depois? [S/n] " r
+            if [[ "$r" =~ ^[nN]$ ]]; then exit 1; fi
+            systemctl stop "$unit"
+            CERT_STOPPED="$unit"
+            sleep 1
+        else
+            err "Libere a porta 80 e rode o script de novo."
+            ss -ltnp "sport = :80"
+            exit 1
+        fi
     fi
 fi
 
@@ -515,9 +601,11 @@ if ! certbot certonly --standalone \
         --agree-tos --no-eff-email \
         --non-interactive \
         --keep-until-expiring; then
+    if [ -n "$CERT_STOPPED" ]; then systemctl start "$CERT_STOPPED" || true; fi
     err "Falha ao emitir o certificado. Confira o DNS, a porta 80 e o firewall da VPS."
     exit 1
 fi
+if [ -n "$CERT_STOPPED" ]; then systemctl start "$CERT_STOPPED" || true; fi
 
 if [ ! -f "$CERT/fullchain.pem" ] || [ ! -f "$CERT/privkey.pem" ]; then
     err "Falha ao localizar certificado."
@@ -566,7 +654,19 @@ chmod +x /etc/letsencrypt/renewal-hooks/{pre,post,deploy}/dropnet.sh
 systemctl enable --now certbot.timer >/dev/null 2>&1 || warn "certbot.timer não encontrado; confira a renovação com: certbot renew --dry-run"
 
 # ---------- 6. serviços ----------
-echo "[6/7] Criando serviços..."
+echo "[6/7] Verificando portas e criando serviços..."
+
+resolve_port WS_PORT  8080 "WS"
+resolve_port WSS_PORT 8443 "WSS"
+resolve_port SSL_PORT 4443 "SSL/TLS"
+if [ "$WS_PORT" = "$WSS_PORT" ] || [ "$WS_PORT" = "$SSL_PORT" ] || [ "$WSS_PORT" = "$SSL_PORT" ]; then
+    err "Duas portas ficaram iguais ($WS_PORT / $WSS_PORT / $SSL_PORT). Rode de novo e escolha portas diferentes."
+    exit 1
+fi
+save_conf
+if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
+    for p in "$WS_PORT" "$WSS_PORT" "$SSL_PORT"; do ufw allow "$p/tcp" >/dev/null 2>&1 || true; done
+fi
 
 cat > /etc/systemd/system/dropnet-ws.service <<'EOF'
 [Unit]
@@ -636,6 +736,16 @@ done
 # ---------- 7. verificação ----------
 echo "[7/7] Verificando..."
 sleep 2
+
+FALHOU=0
+for unit in dropnet-ws dropnet-wss dropnet-ssl; do
+    if systemctl is-enabled --quiet "$unit" 2>/dev/null && ! systemctl is-active --quiet "$unit"; then
+        FALHOU=1
+        err "== $unit NÃO iniciou. Últimas linhas do log: =="
+        journalctl -u "$unit" -n 12 --no-pager || true
+    fi
+done
+if [ "$FALHOU" = "0" ]; then ok "Todos os serviços iniciaram."; else warn "Algum serviço falhou. Copie as mensagens acima e me mande."; fi
 
 if command -v sshd >/dev/null 2>&1; then
     FWD=$(sshd -T 2>/dev/null | awk '/^allowtcpforwarding/{print $2}')
