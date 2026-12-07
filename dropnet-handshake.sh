@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # DROPNET_HANDSHAKE_MARKER (não remova: usado pela verificação do 'handshake update')
+# DROPNET_HANDSHAKE_U2004_MARKER (edição Ubuntu 20.04: o 'update' só aceita releases com esta marca)
 # =============================================================================
-#  DROPNET HANDSHAKE — túnel WebSocket → TCP (SSH local) para Ubuntu 24.04
+#  DROPNET HANDSHAKE — túnel WebSocket → TCP (SSH local) para Ubuntu 20.04 LTS (Python 3.8)
 #
 #  Arquitetura (WS e WSS são independentes e podem estar ativos ao mesmo tempo):
 #
@@ -21,7 +22,7 @@
 set -uo pipefail
 umask 022
 
-HS_VERSION="1.1.0"
+HS_VERSION="1.1.1"
 HS_NAME="DROPNET HANDSHAKE"
 SELF="$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || echo "$0")"
 
@@ -940,13 +941,18 @@ run_tests() { # run_tests [full] — testa apenas os modos ATIVOS
 check_os() {
   # shellcheck disable=SC1091
   . /etc/os-release 2>/dev/null || true
-  if [[ ${ID:-} != ubuntu || ${VERSION_ID:-} != 24.04 ]]; then
-    warn "Projetado para Ubuntu 24.04 (detectado: ${PRETTY_NAME:-desconhecido})."
+  if [[ ${ID:-} != ubuntu || ${VERSION_ID:-} != 20.04 ]]; then
+    warn "Esta edição é para Ubuntu 20.04 (detectado: ${PRETTY_NAME:-desconhecido})."
     ((FORCE_OS)) || confirm "Continuar mesmo assim?" n || exit 1
   fi
+  local mods='import asyncio, ssl, hashlib, base64, struct, signal, argparse'
   command -v python3 >/dev/null 2>&1 || apt_install python3
-  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' \
-    || die "Python 3.10+ necessário (não instalamos versões antigas/extras)."
+  # 'python3-minimal' não traz asyncio/ssl: o pacote 'python3' completa a biblioteca padrão
+  python3 -c "$mods" >/dev/null 2>&1 || apt_install python3
+  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' \
+    || die "Python 3.8+ necessário (o Ubuntu 20.04 traz 3.8; não instalamos versões extras)."
+  python3 -c "$mods" >/dev/null 2>&1 \
+    || die "A biblioteca padrão do Python está incompleta (faltam módulos). Instale: apt install python3"
 }
 
 A_MODE=""; A_DOMAIN=""; A_PORT=""; A_WSPORT=""; A_WSSPORT=""; A_TARGET=""; A_BPORT=""; A_EMAIL=""; A_CERT=""; A_KEY=""; A_REPO=""; A_MAXCONN=""
@@ -1380,6 +1386,8 @@ cmd_update() {
   ok "Integridade verificada (sha256)"
   bash -n "$tmp/dropnet-handshake.sh" || die "Script baixado possui erro de sintaxe. Nada foi alterado."
   grep -q 'DROPNET_HANDSHAKE_MARKER' "$tmp/dropnet-handshake.sh" || die "Arquivo não é um DROPNET HANDSHAKE válido."
+  grep -q 'DROPNET_HANDSHAKE_U2004_MARKER' "$tmp/dropnet-handshake.sh" \
+    || die "A release não é a edição Ubuntu 20.04 — abortado para não substituir a adaptação por uma versão incompatível."
   newv=$(grep -m1 '^HS_VERSION=' "$tmp/dropnet-handshake.sh" | cut -d'"' -f2)
   [[ $newv == "$new" ]] || die "Versão interna ($newv) difere da tag ($new). Abortado."
 
